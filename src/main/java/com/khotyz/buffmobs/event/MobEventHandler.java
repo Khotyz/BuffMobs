@@ -89,9 +89,13 @@ public class MobEventHandler {
     @SubscribeEvent
     public void onWorldTick(LevelTickEvent.Post event) {
         try {
-            if (!BuffMobsConfig.INSTANCE.enabled.get()) return;
             if (!(event.getLevel() instanceof ServerLevel serverLevel)) return;
-            if (serverLevel != serverLevel.getServer().overworld()) return;
+            var server = serverLevel.getServer();
+            if (serverLevel != server.overworld()) return;
+            if (server.getTickCount() % 6000 == 1200 && server.getPlayerList().getPlayerCount() > 0) {
+                BuffMobsWorldData.sweep(server);
+            }
+            if (!BuffMobsConfig.INSTANCE.enabled.get()) return;
             handleDayScaling(serverLevel);
         } catch (Throwable throwable) {
             Guard.report("MobEventHandler.onWorldTick", throwable);

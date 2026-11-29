@@ -1,18 +1,28 @@
 package com.khotyz.buffmobs.data;
 
+import com.khotyz.buffmobs.BuffMobsMod;
+import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.DynamicOps;
+import com.mojang.serialization.RecordBuilder;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -34,8 +44,47 @@ public class BuffMobsWorldData extends SavedData {
             Codec.LONG.fieldOf("nextSummonTick").orElse(0L).forGetter(MobState::nextSummonTick),
             Codec.STRING.listOf().fieldOf("summonedMinions").orElse(List.of()).forGetter(MobState::summonedMinions),
             Codec.LONG.fieldOf("packLastPullTick").orElse(Long.MIN_VALUE).forGetter(MobState::packLastPullTick),
-            Codec.BOOL.fieldOf("bloodMoonGlowing").orElse(false).forGetter(MobState::bloodMoonGlowing)
+            Codec.BOOL.fieldOf("bloodMoonGlowing").orElse(false).forGetter(MobState::bloodMoonGlowing),
+            Codec.LONG.fieldOf("lastSeen").orElse(0L).forGetter(MobState::lastSeen)
     ).apply(instance, MobState::new));
+
+    /**
+     * Linear-time map codec. The stock Codec.unboundedMap decodes into an Object2ObjectArrayMap using
+     * putIfAbsent, which is O(n^2) and froze the server for tens of seconds on saves with ~70k entries.
+     * Malformed entries are skipped instead of failing the whole file.
+     */
+    private static final Codec<Map<String, MobState>> MOB_STATES_CODEC = new Codec<>() {
+        @Override
+        public <T> DataResult<Pair<Map<String, MobState>, T>> decode(DynamicOps<T> ops, T input) {
+            Map<String, MobState> out = new HashMap<>();
+            DataResult<java.util.function.Consumer<java.util.function.BiConsumer<T, T>>> entries = ops.getMapEntries(input);
+            if (entries.result().isEmpty()) return DataResult.success(Pair.of(out, input));
+            entries.result().get().accept((k, v) -> {
+                String key = ops.getStringValue(k).result().orElse(null);
+                if (key == null) return;
+                MobState state = MOB_STATE_CODEC.parse(ops, v).result().orElse(null);
+                if (state != null) out.put(key, state);
+            });
+            return DataResult.success(Pair.of(out, input));
+        }
+
+        @Override
+        public <T> DataResult<T> encode(Map<String, MobState> input, DynamicOps<T> ops, T prefix) {
+            RecordBuilder<T> builder = ops.mapBuilder();
+            for (Map.Entry<String, MobState> e : input.entrySet()) {
+                builder.add(ops.createString(e.getKey()), MOB_STATE_CODEC.encodeStart(ops, e.getValue()));
+            }
+            return builder.build(prefix);
+        }
+
+        @Override
+        public String toString() {
+            return "BuffMobsMobStates";
+        }
+    };
+
+    private static final long STALE_AFTER_MILLIS = 14L * 24 * 60 * 60 * 1000;
+    private static final int MAX_MOB_STATES = 20_000;
 
     public static final Codec<BuffMobsWorldData> CODEC = RecordCodecBuilder.create(instance -> instance.group(
             Codec.LONG.fieldOf("scalingDayOffset").orElse(0L).forGetter(data -> data.scalingDayOffset),
@@ -43,8 +92,11 @@ public class BuffMobsWorldData extends SavedData {
             Codec.LONG.fieldOf("bloodMoonActiveDay").orElse(-1L).forGetter(data -> data.bloodMoonActiveDay),
             Codec.INT.fieldOf("playerDeaths").orElse(0).forGetter(data -> data.playerDeaths),
             Codec.INT.fieldOf("playerMobKills").orElse(0).forGetter(data -> data.playerMobKills),
-            Codec.unboundedMap(Codec.STRING, MOB_STATE_CODEC).fieldOf("mobStates").orElse(Map.of()).forGetter(data -> data.mobStates)
+            MOB_STATES_CODEC.fieldOf("mobStates").orElse(Map.of()).forGetter(data -> data.mobStates)
     ).apply(instance, BuffMobsWorldData::new));
+
+    private static final SavedDataType<BuffMobsWorldData> TYPE =
+            new SavedDataType<>(DATA_NAME, BuffMobsWorldData::new, CODEC, null);
 
     private long scalingDayOffset;
     private long lastBloodMoonDay;
@@ -70,8 +122,7 @@ public class BuffMobsWorldData extends SavedData {
         if (server == null) return null;
         ServerLevel overworld = server.overworld();
         if (overworld == null) return null;
-        return overworld.getDataStorage().computeIfAbsent(
-                new SavedDataType<>(DATA_NAME, BuffMobsWorldData::new, CODEC, null));
+        return overworld.getDataStorage().computeIfAbsent(TYPE);
     }
 
     public static BuffMobsWorldData get(Level level) {
@@ -138,6 +189,7 @@ public class BuffMobsWorldData extends SavedData {
     public void updateMobState(UUID uuid, Consumer<MobState> update) {
         MobState state = getMobState(uuid);
         update.accept(state);
+        state.touch();
         mobStates.put(uuid.toString(), state);
         setDirty();
     }
@@ -148,6 +200,74 @@ public class BuffMobsWorldData extends SavedData {
 
     public void resetMobState(UUID uuid) {
         updateMobState(uuid, MobState::resetGameplayState);
+    }
+
+    public int mobStateCount() {
+        return mobStates.size();
+    }
+
+    /**
+     * Drops per-mob entries that no longer belong to a live mob. Entries of currently loaded mobs are refreshed.
+     * Legacy entries (written before lastSeen existed) that are not loaded and carry no real gameplay data are
+     * discarded immediately; the rest are kept until they have gone unseen for STALE_AFTER_MILLIS.
+     */
+    public int sweepMobStates(Set<String> loadedUuids) {
+        long now = System.currentTimeMillis();
+        int removed = 0;
+        boolean changed = false;
+        Iterator<Map.Entry<String, MobState>> it = mobStates.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, MobState> entry = it.next();
+            MobState state = entry.getValue();
+            if (loadedUuids.contains(entry.getKey())) {
+                if (now - state.lastSeen() > 60_000L) {
+                    state.touch();
+                    changed = true;
+                }
+            } else if (state.lastSeen() <= 0L) {
+                if (state.isTrivial()) {
+                    it.remove();
+                    removed++;
+                } else {
+                    state.touch();
+                    changed = true;
+                }
+            } else if (now - state.lastSeen() > STALE_AFTER_MILLIS) {
+                it.remove();
+                removed++;
+            }
+        }
+        if (mobStates.size() > MAX_MOB_STATES) {
+            List<Map.Entry<String, MobState>> candidates = new ArrayList<>();
+            for (Map.Entry<String, MobState> entry : mobStates.entrySet()) {
+                if (!loadedUuids.contains(entry.getKey())) candidates.add(entry);
+            }
+            candidates.sort((a, b) -> Long.compare(a.getValue().lastSeen(), b.getValue().lastSeen()));
+            int toRemove = mobStates.size() - MAX_MOB_STATES;
+            for (int i = 0; i < toRemove && i < candidates.size(); i++) {
+                mobStates.remove(candidates.get(i).getKey());
+                removed++;
+            }
+        }
+        if (removed > 0 || changed) setDirty();
+        return removed;
+    }
+
+    /** Runs the sweep against every mob currently loaded in any dimension. */
+    public static void sweep(MinecraftServer server) {
+        BuffMobsWorldData data = get(server);
+        if (data == null) return;
+        Set<String> loaded = new HashSet<>();
+        for (ServerLevel level : server.getAllLevels()) {
+            for (Entity entity : level.getAllEntities()) {
+                if (entity instanceof Mob mob && !mob.isRemoved()) loaded.add(mob.getUUID().toString());
+            }
+        }
+        int before = data.mobStateCount();
+        int removed = data.sweepMobStates(loaded);
+        if (removed > 0) {
+            BuffMobsMod.LOGGER.info("[BuffMobs] Pruned {} stale mob states ({} -> {})", removed, before, data.mobStateCount());
+        }
     }
 
     public void clearMobStates() {
@@ -172,16 +292,17 @@ public class BuffMobsWorldData extends SavedData {
         private List<String> summonedMinions;
         private long packLastPullTick;
         private boolean bloodMoonGlowing;
+        private long lastSeen;
 
         public MobState() {
             this(false, false, false, false, false, "", false, 0, false, false,
-                    -100000L, 0L, List.of(), Long.MIN_VALUE, false);
+                    -100000L, 0L, List.of(), Long.MIN_VALUE, false, 0L);
         }
 
         private MobState(boolean eliteEvaluated, boolean elite, boolean eliteGeneratedName, boolean eliteNotified,
                         boolean traitEvaluated, String trait, boolean armorEvaluated, int armorSlotsMask, boolean summonedMinion,
                         boolean lastStandUsed, long lastTeleportTick, long nextSummonTick,
-                        List<String> summonedMinions, long packLastPullTick, boolean bloodMoonGlowing) {
+                        List<String> summonedMinions, long packLastPullTick, boolean bloodMoonGlowing, long lastSeen) {
             this.eliteEvaluated = eliteEvaluated;
             this.elite = elite;
             this.eliteGeneratedName = eliteGeneratedName;
@@ -197,6 +318,7 @@ public class BuffMobsWorldData extends SavedData {
             this.summonedMinions = new ArrayList<>(summonedMinions == null ? List.of() : summonedMinions);
             this.packLastPullTick = packLastPullTick;
             this.bloodMoonGlowing = bloodMoonGlowing;
+            this.lastSeen = lastSeen;
         }
 
         public boolean eliteEvaluated() { return eliteEvaluated; }
@@ -214,6 +336,14 @@ public class BuffMobsWorldData extends SavedData {
         public List<String> summonedMinions() { return List.copyOf(summonedMinions); }
         public long packLastPullTick() { return packLastPullTick; }
         public boolean bloodMoonGlowing() { return bloodMoonGlowing; }
+        public long lastSeen() { return lastSeen; }
+        private void touch() { lastSeen = System.currentTimeMillis(); }
+
+        /** True when the state holds nothing that cannot simply be re-rolled for a mob. */
+        private boolean isTrivial() {
+            return !elite && trait.isEmpty() && armorSlotsMask == 0 && !summonedMinion && !lastStandUsed
+                    && summonedMinions.isEmpty() && !bloodMoonGlowing;
+        }
 
         public void setEliteEvaluated(boolean value) { eliteEvaluated = value; }
         public void setElite(boolean value) { elite = value; }
@@ -253,7 +383,7 @@ public class BuffMobsWorldData extends SavedData {
         private MobState copy() {
             return new MobState(eliteEvaluated, elite, eliteGeneratedName, eliteNotified, traitEvaluated, trait,
                     armorEvaluated, armorSlotsMask, summonedMinion, lastStandUsed, lastTeleportTick, nextSummonTick,
-                    summonedMinions, packLastPullTick, bloodMoonGlowing);
+                    summonedMinions, packLastPullTick, bloodMoonGlowing, lastSeen);
         }
     }
 }
