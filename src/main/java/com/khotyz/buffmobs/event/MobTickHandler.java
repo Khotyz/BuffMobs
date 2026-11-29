@@ -2,6 +2,7 @@ package com.khotyz.buffmobs.event;
 
 import com.khotyz.buffmobs.BuffMobsMod;
 import com.khotyz.buffmobs.config.BuffMobsConfig;
+import com.khotyz.buffmobs.data.BuffMobsWorldData;
 import com.khotyz.buffmobs.util.CombatDraftHandler;
 import com.khotyz.buffmobs.util.MobArmorManager;
 import com.khotyz.buffmobs.util.MobBuffUtil;
@@ -65,6 +66,11 @@ public class MobTickHandler {
             SpecialAbilityHandler.onMobRemoved(mob);
             PackAggressionHandler.onMobRemoved(mob);
             MobArmorManager.onMobRemoved(mob);
+            Entity.RemovalReason reason = mob.getRemovalReason();
+            if (reason != null && reason.shouldDestroy()) {
+                BuffMobsWorldData data = BuffMobsWorldData.get(mob.level());
+                if (data != null) data.removeMobState(uuid);
+            }
         });
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {

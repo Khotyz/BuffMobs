@@ -77,6 +77,9 @@ public class MobEventHandler {
         });
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (server.getTickCount() % 6000 == 1200 && server.getPlayerList().getPlayerCount() > 0) {
+                BuffMobsWorldData.sweep(server);
+            }
             if (!BuffMobsConfig.INSTANCE.enabled) return;
 
             ServerLevel overworld = server.getLevel(Level.OVERWORLD);
